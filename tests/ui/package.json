@@ -1,0 +1,7 @@
+{
+  "name": "ui-smoke-test",
+  "private": true,
+  "description": "Functional smoke test for the vanilla JS frontend",
+  "scripts": { "test": "node ui_test.js" },
+  "devDependencies": { "jsdom": "^26.0.0" }
+}

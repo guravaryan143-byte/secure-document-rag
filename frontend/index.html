@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Leave empty when the UI is served by the API (same origin). Set to e.g. https://api.example.com when hosted separately. -->
+  <meta name="api-base" content="">
+  <title>Marginalia · Secure Document RAG</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Sign in / create account -->
+  <main id="auth-view" class="auth" hidden>
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <div class="wordmark">Marginalia</div>
+      <h1 id="auth-title" class="auth-title">Ask your documents. See where each answer came from.</h1>
+      <form id="auth-form" novalidate>
+        <label for="auth-username">Username</label>
+        <input id="auth-username" name="username" autocomplete="username" required minlength="3" maxlength="32">
+        <label for="auth-password">Password</label>
+        <input id="auth-password" name="password" type="password" autocomplete="current-password" required minlength="10" maxlength="128">
+        <p id="auth-hint" class="hint">Use at least 10 characters.</p>
+        <p id="auth-error" class="inline-error" role="alert" hidden></p>
+        <button id="auth-submit" class="btn primary" type="submit">Sign in</button>
+      </form>
+      <button id="auth-toggle" class="link-btn" type="button">New here? Create an account</button>
+    </section>
+  </main>
+
+  <!-- Application -->
+  <div id="app-view" class="app" hidden>
+    <aside class="rail" id="rail" aria-label="Documents">
+      <div class="rail-head">
+        <div class="wordmark">Marginalia</div>
+        <button id="rail-close" class="icon-btn rail-close" type="button" aria-label="Close documents panel"></button>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload a document. Click, or drop a file here.">
+        <div class="dz-icon" id="dz-icon"></div>
+        <div class="dz-title">Add a document</div>
+        <div class="dz-sub">PDF or text, up to <span id="max-mb">10</span> MB. Drop it here or click to browse.</div>
+        <input id="file-input" type="file" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden>
+      </div>
+
+      <div class="rail-section-title">Your library</div>
+      <ul id="doc-list" class="doc-list" aria-live="polite"></ul>
+      <p id="doc-empty" class="rail-empty" hidden>No documents yet. Anything you upload stays private to your account.</p>
+
+      <div class="rail-foot">
+        <span id="whoami" class="whoami"></span>
+        <button id="logout" class="link-btn" type="button">Sign out</button>
+      </div>
+    </aside>
+
+    <section class="stage">
+      <header class="stage-head">
+        <button id="rail-open" class="btn ghost rail-open" type="button">Documents</button>
+        <div id="scope-label" class="scope-label">No documents selected</div>
+      </header>
+
+      <div id="thread" class="thread" aria-live="polite" aria-label="Conversation">
+        <div id="empty-state" class="empty">
+          <h1 class="empty-title">Answers that show their work.</h1>
+          <p class="empty-body" id="empty-body">Upload a PDF, then ask a question. Every answer comes only from your documents and lists the exact page it was found on.</p>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <p id="banner" class="banner" role="alert" hidden></p>
+        <form id="composer" class="composer" novalidate>
+          <label for="question" class="sr-only">Your question</label>
+          <textarea id="question" rows="1" maxlength="1000" placeholder="Ask something your documents can answer"></textarea>
+          <button id="send" class="btn primary send" type="submit" disabled>Ask</button>
+        </form>
+        <p class="fineprint">Answers are generated from retrieved passages only. Check the sources before relying on them.</p>
+      </div>
+    </section>
+  </div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>
