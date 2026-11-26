@@ -138,7 +138,7 @@ class GeminiEmbedder:
 
 def build_embedder(settings: Settings, client: httpx.AsyncClient) -> Embedder:
     if settings.embedding_provider == "local":
-        return HashEmbedder()
+        return HashEmbedder(dim=settings.embedding_dim)
     if settings.embedding_provider == "openai":
         return OpenAIEmbedder(client, settings)
     return GeminiEmbedder(client, settings)

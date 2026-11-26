@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from ..utils.aio import run_sync
 from ..utils.logging import log_event
 from .embeddings import Embedder
-from .vectorstore import RetrievedChunk, VectorStore
+from .vectorstore import RetrievedChunk, VectorIndex
 
 log = logging.getLogger("rag.retriever")
 
@@ -20,7 +20,7 @@ class RetrievalResult:
 
 
 class Retriever:
-    def __init__(self, embedder: Embedder, store: VectorStore) -> None:
+    def __init__(self, embedder: Embedder, store: VectorIndex) -> None:
         self.embedder, self.store = embedder, store
 
     async def retrieve(

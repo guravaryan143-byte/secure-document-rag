@@ -19,6 +19,7 @@ _REDACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_KEY]"),
     (re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*"), "[REDACTED_JWT]"),
     (re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(postgres(?:ql)?://[^:\s/@]+:)[^@\s]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r'(?i)((?:api[_-]?key|password|secret|token)\\?"?\s*[:=]\s*\\?"?)[^\s,"\'}\\]+'), r"\1[REDACTED]"),
 ]
 

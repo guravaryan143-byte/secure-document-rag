@@ -78,10 +78,10 @@ async def index_document(services: Services, doc: DocumentRecord, pages: list[Pa
                 raise AppError("NO_USABLE_TEXT", "No usable text was found in this file.", 422)
             embeddings = await services.embedder.embed_documents([c.text for c in chunks])  # once per document, never per query
             await run_sync(services.vectors.add_chunks, chunks, embeddings)
-        if not await run_sync(services.db.document_exists, doc.id):  # deleted while we were indexing
+        if not await run_sync(services.db.document_exists, doc.id, user_id=doc.user_id):  # deleted while we were indexing
             await run_sync(services.vectors.delete_document, doc.user_id, doc.id)
             return
-        await run_sync(services.db.update_document, doc.id, status="ready", chunks=len(chunks))
+        await run_sync(services.db.update_document, doc.id, status="ready", chunks=len(chunks), user_id=doc.user_id)
         log_event(log, "document_processing_completed", document_id=doc.id, user_id=doc.user_id, chunks=len(chunks))
     except Exception as exc:
         log_event(log, "document_processing_failed", level=logging.ERROR, document_id=doc.id, user_id=doc.user_id,
@@ -92,6 +92,6 @@ async def index_document(services: Services, doc: DocumentRecord, pages: list[Pa
         except Exception:
             pass
         try:
-            await run_sync(services.db.update_document, doc.id, status="failed", error=_safe_failure_message(exc))
+            await run_sync(services.db.update_document, doc.id, status="failed", error=_safe_failure_message(exc), user_id=doc.user_id)
         except Exception:
             log.exception("could_not_record_failure")

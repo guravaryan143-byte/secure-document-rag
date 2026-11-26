@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     embedding_api_key: SecretStr = SecretStr("")
     embedding_base_url: str = ""
+    embedding_dim: int = 1024
     embedding_timeout_seconds: float = 30.0
     embedding_batch_size: int = 64
 
@@ -103,12 +104,24 @@ class Settings(BaseSettings):
             raise ValueError("SIMILARITY_THRESHOLD must be between 0 and 1")
         if not 0 < self.max_upload_mb <= 50:
             raise ValueError("MAX_UPLOAD_MB must be between 0 and 50")
+        if not 1 <= self.embedding_dim <= 4096:
+            raise ValueError("EMBEDDING_DIM must be between 1 and 4096")
         return self
 
     # --- derived values --------------------------------------------------------
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.database_url.startswith(("postgresql://", "postgres://"))
+
+    @property
+    def normalized_database_url(self) -> str:
+        if self.database_url.startswith("postgres://"):
+            return "postgresql://" + self.database_url[len("postgres://"):]
+        return self.database_url
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -158,7 +171,7 @@ class Settings(BaseSettings):
 
     @property
     def embedding_fingerprint(self) -> str:
-        return f"{self.embedding_provider}:{self.embedding_model or 'builtin'}"
+        return f"{self.embedding_provider}:{self.embedding_model or 'builtin'}:{self.embedding_dim}"
 
     # --- validation ------------------------------------------------------------
     def problems(self, *, check_llm: bool = True, check_embeddings: bool = True) -> list[str]:
@@ -166,8 +179,10 @@ class Settings(BaseSettings):
         issues: list[str] = []
         prod = self.is_production
 
-        if self.database_url and not self.database_url.startswith("sqlite:///"):
-            issues.append("DATABASE_URL: only sqlite:/// URLs are implemented (see README for PostgreSQL migration)")
+        if self.database_url and not self.database_url.startswith(("sqlite:///", "postgresql://", "postgres://")):
+            issues.append("DATABASE_URL must start with sqlite:///, postgresql://, or postgres://")
+        if self.is_postgres and self.embedding_dim > 2000:
+            issues.append("EMBEDDING_DIM must be <= 2000 when using PostgreSQL pgvector HNSW indexes")
 
         if prod:
             if len(self.jwt_secret.get_secret_value()) < 32:

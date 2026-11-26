@@ -8,7 +8,7 @@ Built for public deployment: API keys never reach the browser, uploads are treat
 
 - PDF and `.txt` upload with real validation (magic bytes, size, encryption, active content), processed in the background with a visible status
 - Recursive chunking, one page at a time, so every chunk carries a trustworthy page number
-- ChromaDB vector store with mandatory per-user filtering
+- ChromaDB (local default) or PostgreSQL + pgvector (`DATABASE_URL=postgresql://...`) vector store with mandatory per-user filtering
 - Strictly grounded answers: unsupported questions get a fixed fallback message, and the LLM is not even called when retrieval confidence is low
 - Structured citations (`document`, `page`, `chunk_id`, `score`, `snippet`) built from stored metadata, never from model text
 - Accounts (scrypt password hashes, JWT with expiry), rate limiting, login lockout, CORS allow-list, security headers
@@ -37,7 +37,7 @@ Design note: the spec prefers LangChain's `PyPDFLoader`. `PyPDFLoader` is a thin
 
 ## Tech stack
 
-Python 3.12 · FastAPI · Pydantic v2 · ChromaDB · `pypdf` · `langchain-text-splitters` · httpx · PyJWT · SQLite (users and document registry) · vanilla JS frontend served by the API.
+Python 3.12 · FastAPI · Pydantic v2 · ChromaDB / PostgreSQL + pgvector (`psycopg` 3) · `pypdf` · `langchain-text-splitters` · httpx · PyJWT · SQLite (dev default) · vanilla JS frontend served by the API.
 LLM and embeddings: Gemini, OpenAI (or any OpenAI-compatible endpoint) or Anthropic, selected by environment variable.
 
 ## Installation
@@ -74,7 +74,8 @@ Edit `.env` (it is git-ignored). `.env.example` lists every variable with placeh
 | `CORS_ORIGINS`, `ALLOWED_HOSTS` | Explicit origins and hostnames. `*` is rejected in production |
 | `TRUSTED_PROXY_COUNT` | Number of reverse proxies in front of the app (1 on Render/Railway) so rate limits see real client IPs |
 | `ALLOW_REGISTRATION` | Set `false` to close sign-ups on a public deployment |
-| `DATA_DIR`, `DATABASE_URL` | Where SQLite, Chroma and temp uploads live (must be a persistent volume in production) |
+| `DATABASE_URL`, `DATA_DIR` | Empty = SQLite + Chroma under `DATA_DIR`. Set `postgresql://...` for PostgreSQL + pgvector |
+| `EMBEDDING_DIM` | Vector dimension for `pgvector` schema (default `1024`, HNSW limit `<= 2000`) |
 | `CHUNK_SIZE`, `CHUNK_OVERLAP`, `TOP_K`, `SIMILARITY_THRESHOLD` | Retrieval tuning (defaults 1000 / 150 / 5 / 0.25) |
 | `MAX_UPLOAD_MB`, `MAX_PDF_PAGES`, `MAX_DOCUMENTS_PER_USER`, `RATE_LIMIT_*` | Abuse limits |
 
@@ -98,6 +99,22 @@ python scripts/fake_llm_server.py          # separate terminal
 ```
 
 Sample documents are in `sample_docs/` (regenerate with `python scripts/make_sample_pdfs.py`), including `prompt_injection_test.pdf`.
+
+## PostgreSQL + pgvector
+
+Set `DATABASE_URL=postgresql://...` in `.env` (or start Postgres cleanly with `docker compose up -d db`), then apply SQL migrations before starting the server:
+
+```bash
+python scripts/migrate.py           # apply migrations (or python -m app.db.migrate from backend/)
+python scripts/migrate.py --check   # verify schema status
+```
+
+To migrate existing SQLite + Chroma data into PostgreSQL + pgvector:
+
+```bash
+python scripts/migrate_sqlite_chroma_to_postgres.py --dry-run
+python scripts/migrate_sqlite_chroma_to_postgres.py
+```
 
 ## API
 
@@ -186,7 +203,7 @@ Coverage: upload validation, invalid/corrupt/scanned/encrypted/active-content fi
 - Prompt-injection and grounding rules are enforced in code where possible, but how well a given model follows the system prompt is not guaranteed. Run manual check 2 with your model.
 - PDF parsing runs in-process (`pypdf`) with caps and a timeout, but without OS-level sandboxing. For hostile multi-tenant use, parse in a separate low-privilege worker. The active-content scan is a heuristic.
 - No OCR: scanned PDFs are rejected with a clear message. Tables and multi-column layouts may extract imperfectly.
-- Single-instance design: in-memory rate limiter, local Chroma, SQLite. JWTs are stateless (no server-side revocation; 60-minute lifetime by default) and stored in `sessionStorage`, which is protected by the strict CSP and text-only rendering but is still readable by script if an XSS bug is ever introduced.
+- Single-instance rate limiter (`in-memory`); PostgreSQL + pgvector handles persistent relational + vector storage, while moving rate limiting to Redis enables horizontal scaling across multiple workers. JWTs are stateless (no server-side revocation; 60-minute lifetime by default) and stored in `sessionStorage`, which is protected by the strict CSP and text-only rendering but is still readable by script if an XSS bug is ever introduced.
 - The `local` embedder is a keyword-hashing stub for tests and offline demos, not semantic search.
 - Changing the embedding model requires re-uploading documents (the app detects the mismatch and refuses to mix them).
 - The Docker image and the visual appearance in a real browser were not verified in the build environment.

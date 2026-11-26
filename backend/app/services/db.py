@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Protocol
 
 
 def _now() -> str:
@@ -65,6 +65,28 @@ CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, created_at);
 
 class UsernameTaken(Exception):
     pass
+
+
+class DocumentRepository(Protocol):
+    """Contract for user and per-user document persistence."""
+
+    def create_user(self, username: str, password_hash: str) -> User: ...
+    def get_user_by_username(self, username: str) -> User | None: ...
+    def get_user_by_id(self, user_id: str) -> User | None: ...
+    def create_document(
+        self, *, user_id: str, filename: str, file_type: str, size_bytes: int, pages: int | None
+    ) -> DocumentRecord: ...
+    def update_document(
+        self, doc_id: str, *, status: str, chunks: int | None = None, error: str | None = None, user_id: str | None = None
+    ) -> bool: ...
+    def get_document(self, user_id: str, doc_id: str) -> DocumentRecord | None: ...
+    def document_exists(self, doc_id: str, *, user_id: str | None = None) -> bool: ...
+    def list_documents(self, user_id: str) -> list[DocumentRecord]: ...
+    def count_documents(self, user_id: str) -> int: ...
+    def delete_document(self, user_id: str, doc_id: str) -> bool: ...
+    def fail_stale_processing(self) -> int: ...
+    def ping(self) -> None: ...
+    def close(self) -> None: ...
 
 
 class Database:
@@ -126,10 +148,20 @@ class Database:
         assert doc is not None
         return doc
 
-    def update_document(self, doc_id: str, *, status: str, chunks: int | None = None, error: str | None = None) -> bool:
+    def update_document(
+        self, doc_id: str, *, status: str, chunks: int | None = None, error: str | None = None, user_id: str | None = None
+    ) -> bool:
         with self._conn() as c:
-            cur = c.execute("UPDATE documents SET status=?, chunks=COALESCE(?, chunks), error=?, updated_at=? WHERE id=?",
-                            (status, chunks, error, _now(), doc_id))
+            if user_id is not None:
+                cur = c.execute(
+                    "UPDATE documents SET status=?, chunks=COALESCE(?, chunks), error=?, updated_at=? WHERE id=? AND user_id=?",
+                    (status, chunks, error, _now(), doc_id, user_id),
+                )
+            else:
+                cur = c.execute(
+                    "UPDATE documents SET status=?, chunks=COALESCE(?, chunks), error=?, updated_at=? WHERE id=?",
+                    (status, chunks, error, _now(), doc_id),
+                )
         return cur.rowcount > 0
 
     def get_document(self, user_id: str, doc_id: str) -> DocumentRecord | None:
@@ -137,8 +169,10 @@ class Database:
             row = c.execute("SELECT * FROM documents WHERE id = ? AND user_id = ?", (doc_id, user_id)).fetchone()
         return self._doc(row) if row else None
 
-    def document_exists(self, doc_id: str) -> bool:
+    def document_exists(self, doc_id: str, *, user_id: str | None = None) -> bool:
         with self._conn() as c:
+            if user_id is not None:
+                return c.execute("SELECT 1 FROM documents WHERE id = ? AND user_id = ?", (doc_id, user_id)).fetchone() is not None
             return c.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone() is not None
 
     def list_documents(self, user_id: str) -> list[DocumentRecord]:
@@ -163,3 +197,6 @@ class Database:
     def ping(self) -> None:
         with self._conn() as c:
             c.execute("SELECT 1")
+
+    def close(self) -> None:
+        pass

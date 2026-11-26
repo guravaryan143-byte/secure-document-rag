@@ -21,7 +21,7 @@
   const state = { token: readToken(), user: null, docs: [], deselected: new Set(), pollTimer: null, busy: false, mode: "login" };
 
   class ApiError extends Error {
-    constructor(code, message, status) { super(message); this.code = code; this.status = status; }
+    constructor(code, message, status, details = null) { super(message); this.code = code; this.status = status; this.details = details; }
   }
 
   function readToken() { try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; } }
@@ -64,8 +64,9 @@
     try { data = await res.json(); } catch { /* non-JSON body */ }
     if (!res.ok) {
       const err = (data && data.error) || {};
+      const detail = data && typeof data.detail === "string" ? data.detail : "";
       if (res.status === 401 && state.token) { signOut("Your session ended. Sign in again to continue."); }
-      throw new ApiError(err.code || "error", err.message || "Something went wrong. Please try again.", res.status);
+      throw new ApiError(err.code || "error", err.message || detail || "Something went wrong. Please try again.", res.status, err.details || null);
     }
     return data;
   }
@@ -103,7 +104,12 @@
       $("auth-password").value = "";
       await enterApp();
     } catch (e) {
-      const msg = e.code === "VALIDATION_ERROR" ? "Use a username of 3 to 32 letters, numbers, dots, dashes or underscores, and a password of at least 10 characters." : e.message;
+      let msg = e.message;
+      if (e.code === "VALIDATION_ERROR") {
+        msg = state.mode === "register"
+          ? "Use a username of 3 to 32 letters, numbers, dots, dashes or underscores, and a password of at least 10 characters."
+          : "Enter both your username and password.";
+      }
       const el = $("auth-error"); el.hidden = false; el.textContent = msg;
     } finally { btn.disabled = false; }
   }
@@ -278,7 +284,7 @@
 
     setMode("login");
     if (state.token) {
-      api("/api/auth/me").then((u) => { state.user = u; return enterApp(); }).catch(() => signOut(""));
+      api("/api/auth/me").then((u) => { state.user = u; return enterApp(); }).catch((e) => { if (state.token) signOut(e && e.code === "network" ? e.message : ""); });
     } else showAuth("");
   }
 

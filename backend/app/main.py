@@ -21,7 +21,8 @@ from .rag.llm import LLMClient
 from .security.middleware import (BodySizeLimitMiddleware, GlobalRateLimitMiddleware, MethodAllowListMiddleware,
                                   RequestContextMiddleware, SecurityHeadersMiddleware)
 from .services.container import Services, build_services
-from .utils.errors import AppError, error_payload
+from .utils.aio import run_sync
+from .utils.errors import AppError, DatabaseError, VectorStoreError, error_payload
 from .utils.logging import request_id_var, setup_logging
 
 log = logging.getLogger("rag.app")
@@ -45,6 +46,7 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
             yield
         finally:
             await services.http.aclose()
+            await run_sync(services.close)
 
     docs = None if settings.is_production else "/docs"
     app = FastAPI(title="Secure Document RAG", version="1.0.0", lifespan=lifespan, docs_url=docs, redoc_url=None,
@@ -61,6 +63,20 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         # Field + message only. Never echo submitted values (they may contain passwords or document text).
         details = [{"field": ".".join(str(p) for p in e["loc"] if p != "body"), "message": e["msg"]} for e in exc.errors()]
         return JSONResponse(error_payload("VALIDATION_ERROR", "The request was not valid.", request_id_var.get(), details), status_code=422)
+
+    @app.exception_handler(DatabaseError)
+    async def database_error_handler(_: Request, __: DatabaseError) -> JSONResponse:
+        return JSONResponse(
+            error_payload("DATABASE_UNAVAILABLE", "The database is temporarily unavailable. Please try again.", request_id_var.get()),
+            status_code=503,
+        )
+
+    @app.exception_handler(VectorStoreError)
+    async def vector_error_handler(_: Request, __: VectorStoreError) -> JSONResponse:
+        return JSONResponse(
+            error_payload("INDEX_UNAVAILABLE", "The document index is temporarily unavailable. Please try again.", request_id_var.get()),
+            status_code=503,
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:

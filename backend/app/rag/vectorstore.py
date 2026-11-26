@@ -11,6 +11,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
@@ -34,6 +35,19 @@ class RetrievedChunk:
     chunk_index: int
     text: str
     score: float  # cosine similarity, 1.0 = identical direction
+
+
+class VectorIndex(Protocol):
+    """Contract for tenant-scoped vector indexing and similarity search."""
+
+    def add_chunks(self, chunks: list[Chunk], embeddings: list[list[float]]) -> None: ...
+    def delete_document(self, user_id: str, document_id: str) -> None: ...
+    def query(
+        self, embedding: list[float], *, user_id: str, document_ids: list[str] | None, top_k: int
+    ) -> list[RetrievedChunk]: ...
+    def list_chunk_locations(self, user_id: str, document_id: str) -> list[tuple[int, int, str]]: ...
+    def count(self) -> int: ...
+    def close(self) -> None: ...
 
 
 class VectorStore:
@@ -125,3 +139,6 @@ class VectorStore:
             return self._col.count()
         except Exception as exc:
             raise VectorStoreError("vector count failed") from exc
+
+    def close(self) -> None:
+        pass

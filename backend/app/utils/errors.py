@@ -27,6 +27,10 @@ class VectorStoreError(Exception):
     """The vector database failed. Detailed cause is logged, never returned."""
 
 
+class DatabaseError(Exception):
+    """The relational database failed. Detailed cause is logged, never returned."""
+
+
 def upstream_to_app_error(exc: UpstreamError, service: str = "AI") -> AppError:
     """Map a provider failure onto a safe, user-facing error."""
     if exc.kind == "timeout":
