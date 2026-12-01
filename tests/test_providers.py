@@ -43,7 +43,10 @@ def test_gemini_llm_key_is_in_header_not_url(tmp_path):
 
     def handler(req):
         seen.update(url=str(req.url), key=req.headers.get("x-goog-api-key"), body=json.loads(req.content))
-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "a"}, {"text": "b"}]}}]})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "a"}, {"text": "b"}]}}]},
+        )
 
     s = make_settings(tmp_path, llm_provider="gemini", llm_model="gemini-test")
 
@@ -104,6 +107,68 @@ def test_embedders_batch_and_keep_order(tmp_path):
             return await GeminiEmbedder(c, s).embed_query("q")
 
     assert run(go2()) == [0.1, 0.2]
+
+
+def test_modern_embedding_models_send_configured_dimensions(tmp_path):
+    seen_openai = {}
+    seen_gemini = {}
+
+    def oai(req):
+        seen_openai.update(json.loads(req.content))
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.5] * 1024}]})
+
+    def gem(req):
+        seen_gemini.update(json.loads(req.content))
+        return httpx.Response(200, json={"embeddings": [{"values": [3.0, 4.0] + [0.0] * 1022}]})
+
+    so = make_settings(tmp_path, embedding_provider="openai", embedding_model="text-embedding-3-small", embedding_dim=1024)
+    sg = make_settings(tmp_path, embedding_provider="gemini", embedding_model="gemini-embedding-001", embedding_dim=1024, llm_provider="gemini")
+
+    async def go():
+        async with client(oai) as co, client(gem) as cg:
+            ov = await OpenAIEmbedder(co, so).embed_query("hello")
+            gv = await GeminiEmbedder(cg, sg).embed_query("hello")
+            return ov, gv
+
+    ov, gv = run(go())
+    assert seen_openai["dimensions"] == 1024 and len(ov) == 1024
+    assert seen_gemini["requests"][0]["outputDimensionality"] == 1024
+    assert round(gv[0], 3) == 0.6 and round(gv[1], 3) == 0.8  # truncated embeddings are L2-normalized
+
+
+def test_blank_optional_numeric_setting_uses_default(tmp_path):
+    from app.config import Settings
+
+    s = Settings(
+        _env_file=None,
+        data_dir=str(tmp_path),
+        llm_max_output_tokens="",
+    )
+    assert s.llm_max_output_tokens == 1024
+
+
+def test_gemini_api_key_and_jwt_secret_key_aliases(tmp_path):
+    from app.config import Settings
+    from pydantic import SecretStr
+
+    s = Settings(
+        _env_file=None,
+        app_env="production",
+        data_dir=str(tmp_path),
+        allowed_hosts="app.example.com",
+        cors_origins="https://app.example.com",
+        database_url="postgresql://user:pass@db.example.com:5432/app",
+        jwt_secret_key=SecretStr("j" * 40),
+        llm_provider="gemini",
+        llm_model="gemini-flash-lite-latest",
+        gemini_api_key=SecretStr("AQ.test-SENTINEL-key-placeholder-0123456789"),
+        embedding_provider="gemini",
+        embedding_model="gemini-embedding-001",
+    )
+    assert s.jwt_secret.get_secret_value() == "j" * 40
+    assert s.llm_api_key.get_secret_value() == "AQ.test-SENTINEL-key-placeholder-0123456789"
+    assert s.effective_embedding_api_key.get_secret_value() == "AQ.test-SENTINEL-key-placeholder-0123456789"
+    assert s.problems() == []
 
 
 def test_embedding_count_mismatch_is_a_bad_response(tmp_path):

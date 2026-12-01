@@ -61,6 +61,11 @@ class HashEmbedder:
         return "HashEmbedder()"
 
 
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec] if norm > 0 else vec
+
+
 class OpenAIEmbedder:
     def __init__(self, client: httpx.AsyncClient, settings: Settings) -> None:
         self.client, self.s = client, settings
@@ -70,10 +75,13 @@ class OpenAIEmbedder:
         out: list[list[float]] = []
         for i in range(0, len(texts), self.s.embedding_batch_size):
             batch = texts[i : i + self.s.embedding_batch_size]
+            payload: dict = {"model": self.s.embedding_model, "input": batch}
+            if self.s.embedding_model.startswith("text-embedding-3"):
+                payload["dimensions"] = self.s.embedding_dim
             data = await post_json(
                 self.client, f"{self.base}/embeddings",
                 headers={"Authorization": f"Bearer {self.s.effective_embedding_api_key.get_secret_value()}"},
-                payload={"model": self.s.embedding_model, "input": batch},
+                payload=payload,
                 timeout=self.s.embedding_timeout_seconds, max_retries=self.s.llm_max_retries, provider="openai-embeddings",
             )
             try:
@@ -106,19 +114,28 @@ class GeminiEmbedder:
 
     async def _embed(self, texts: list[str], task: str) -> list[list[float]]:
         model = self.s.embedding_model
+        supports_dim = model.startswith(("gemini-embedding-", "text-embedding-004"))
         out: list[list[float]] = []
         step = min(self.s.embedding_batch_size, 100)  # Gemini batch limit
         for i in range(0, len(texts), step):
             batch = texts[i : i + step]
+            requests_payload = []
+            for t in batch:
+                item: dict = {"model": f"models/{model}", "content": {"parts": [{"text": t}]}, "taskType": task}
+                if supports_dim:
+                    item["outputDimensionality"] = self.s.embedding_dim
+                requests_payload.append(item)
             data = await post_json(
                 self.client, f"{self.BASE}/models/{model}:batchEmbedContents",
                 headers={"x-goog-api-key": self.s.effective_embedding_api_key.get_secret_value()},
-                payload={"requests": [{"model": f"models/{model}", "content": {"parts": [{"text": t}]}, "taskType": task}
-                                      for t in batch]},
+                payload={"requests": requests_payload},
                 timeout=self.s.embedding_timeout_seconds, max_retries=self.s.llm_max_retries, provider="gemini-embeddings",
             )
             try:
-                vectors = [[float(x) for x in e["values"]] for e in data["embeddings"]]
+                vectors = [
+                    _l2_normalize([float(x) for x in e["values"]]) if supports_dim else [float(x) for x in e["values"]]
+                    for e in data["embeddings"]
+                ]
             except (KeyError, TypeError, ValueError):
                 raise UpstreamError("bad_response", provider="gemini-embeddings") from None
             if len(vectors) != len(batch):

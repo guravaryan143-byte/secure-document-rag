@@ -151,8 +151,8 @@
       let armed = null;
       del.addEventListener("click", async () => {
         if (!armed) {
-          del.replaceChildren("Confirm"); del.classList.add("confirm");
-          armed = setTimeout(() => { armed = null; del.classList.remove("confirm"); del.replaceChildren(icon("trash")); }, 3000);
+          del.replaceChildren("Confirm"); del.classList.add("confirm"); del.setAttribute("aria-label", "Confirm delete " + doc.filename);
+          armed = setTimeout(() => { armed = null; del.classList.remove("confirm"); del.setAttribute("aria-label", "Delete " + doc.filename); del.replaceChildren(icon("trash")); }, 3000);
           return;
         }
         clearTimeout(armed); del.disabled = true;
@@ -168,11 +168,19 @@
   }
 
   async function uploadFiles(files) {
-    for (const file of files) {
-      const form = new FormData(); form.append("file", file, file.name);
-      try { await api("/api/documents/upload", { method: "POST", form }); toast("Uploaded " + file.name + ". Reading it now…"); }
-      catch (e) { toast(file.name + ": " + e.message, true); }
-      await loadDocs();
+    const dz = $("dropzone"), title = $("dz-title");
+    dz.classList.add("uploading"); dz.setAttribute("aria-busy", "true");
+    try {
+      for (const file of files) {
+        if (title) title.textContent = "Uploading " + file.name + "…";
+        const form = new FormData(); form.append("file", file, file.name);
+        try { await api("/api/documents/upload", { method: "POST", form }); toast("Uploaded " + file.name + ". Reading it now…"); }
+        catch (e) { toast(file.name + ": " + e.message, true); }
+        await loadDocs();
+      }
+    } finally {
+      dz.classList.remove("uploading"); dz.removeAttribute("aria-busy");
+      if (title) title.textContent = "Add a document";
     }
   }
 
@@ -200,12 +208,20 @@
       const pct = Math.round(Math.max(0, Math.min(1, src.score)) * 100);
       const fill = h("i"); fill.style.width = pct + "%";
       const quote = h("p", { class: "ev-quote", text: src.snippet, title: "Click to expand" });
-      quote.addEventListener("click", () => quote.classList.toggle("open"));
+      const expandBtn = h("button", { class: "ev-expand", type: "button", text: "Expand", "aria-expanded": "false" });
+      const toggleExpand = () => {
+        const open = quote.classList.toggle("open");
+        expandBtn.setAttribute("aria-expanded", String(open));
+        expandBtn.textContent = open ? "Collapse" : "Expand";
+      };
+      quote.addEventListener("click", toggleExpand);
+      expandBtn.addEventListener("click", toggleExpand);
       return h("li", { class: "ev", "aria-label": `${src.document}, ${src.location}` },
         h("div", { class: "ev-tab" }, h("b", { text: rest.join(" ") || "·" }), h("span", { text: label.toLowerCase() })),
         h("div", { class: "ev-body" },
           h("div", { class: "ev-top" }, h("span", { class: "ev-file", text: src.document, title: src.document }),
-            h("div", { class: "meter", role: "img", "aria-label": "Relevance " + pct + "%", title: "Relevance " + pct + "%" }, fill)),
+            h("div", { class: "ev-meta-right" }, expandBtn,
+              h("div", { class: "meter", role: "img", "aria-label": "Relevance " + pct + "%", title: "Relevance " + pct + "%" }, fill))),
           quote));
     });
     return [h("div", { class: "ledger-title", text: sources.length === 1 ? "Source" : `Sources (${sources.length})` }), h("ul", { class: "ledger" }, items)];
@@ -262,6 +278,7 @@
     $("logout").addEventListener("click", () => signOut(""));
     $("rail-open").addEventListener("click", () => $("rail").classList.add("open"));
     $("rail-close").addEventListener("click", () => $("rail").classList.remove("open"));
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("rail").classList.remove("open"); });
 
     const dz = $("dropzone"), input = $("file-input");
     dz.addEventListener("click", () => input.click());

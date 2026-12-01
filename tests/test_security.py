@@ -2,6 +2,7 @@
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from scripts.scan_secrets import scan
 # Key-shaped fixtures are assembled at runtime so the repository secret scan sees no literal keys.
 FAKE_OPENAI_KEY = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
 FAKE_GOOGLE_KEY = "AIza" + "SyA1234567890abcdefghijklmnopqrstu"
+FAKE_AQUA_GOOGLE_KEY = "AQ." + "Ab8TestSentinel1234567890abcdefghij"
 FAKE_JWT = ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0", "abcdefghijklmnop"])
 
 
@@ -72,11 +74,12 @@ def test_oversized_json_body_rejected(ctx):
 def test_production_config_validation():
     bad = Settings(_env_file=None, app_env="production", cors_origins="*", allowed_hosts="*", embedding_provider="local")
     problems = " | ".join(bad.problems())
-    for needle in ("JWT_SECRET", "CORS_ORIGINS", "ALLOWED_HOSTS", "EMBEDDING_PROVIDER=local", "LLM_API_KEY", "LLM_MODEL"):
+    for needle in ("DATABASE_URL", "JWT_SECRET", "CORS_ORIGINS", "ALLOWED_HOSTS", "EMBEDDING_PROVIDER=local", "LLM_API_KEY", "LLM_MODEL"):
         assert needle in problems
     good = Settings(_env_file=None, app_env="production", jwt_secret=SecretStr("j" * 40), cors_origins="https://app.example.com",
                     allowed_hosts="app.example.com", llm_model="m", llm_api_key=SecretStr("k" * 12), embedding_provider="openai",
-                    embedding_model="e", embedding_api_key=SecretStr("k" * 12))
+                    embedding_model="e", embedding_api_key=SecretStr("k" * 12),
+                    database_url="postgresql://user:pass@db.example.com:5432/app")
     assert good.problems() == []
     assert Settings(_env_file=None, llm_base_url="http://evil.example/v1").problems(check_embeddings=False)  # no plain-http endpoints
 
@@ -88,8 +91,40 @@ def test_missing_environment_variables_fail_fast_with_a_clear_message(tmp_path):
     assert "JWT_SECRET" in str(exc.value) and "LLM_API_KEY" in str(exc.value)
 
 
-def test_production_mode_hardening(make_ctx):
-    ctx = make_ctx(app_env="production", embedding_provider="openai", embedding_model="m", embedding_api_key=SecretStr("k" * 12))
+def test_production_mode_hardening(make_ctx, monkeypatch):
+    import app.main as main_module
+
+    class FakeDatabase:
+        def ping(self): return None
+        def close(self): return None
+
+    class FakeVectors:
+        def count(self): return 0
+        def close(self): return None
+
+    async def fake_lifespan_http_close():
+        return None
+
+    fake_http = SimpleNamespace(aclose=fake_lifespan_http_close)
+    fake_services = SimpleNamespace(
+        db=FakeDatabase(),
+        vectors=FakeVectors(),
+        limiter=SimpleNamespace(check=lambda key, limit, window_seconds=60.0: 0.0),
+        http=fake_http,
+        close=lambda: None,
+        login_failures=SimpleNamespace(),
+        index_semaphore=SimpleNamespace(),
+        pool=None,
+    )
+    monkeypatch.setattr(main_module, "build_services", lambda *a, **k: fake_services)
+
+    ctx = make_ctx(
+        app_env="production",
+        database_url="postgresql://user:pass@db.example.com:5432/app",
+        embedding_provider="openai",
+        embedding_model="m",
+        embedding_api_key=SecretStr("k" * 12),
+    )
     assert "max-age" in ctx.client.get("/api/health").headers["strict-transport-security"]
     assert ctx.client.get("/docs").status_code == 404 and ctx.client.get("/openapi.json").status_code == 404
 
@@ -101,6 +136,16 @@ def test_health_exposes_nothing_sensitive(ctx, tmp_path):
     assert ready.json()["status"] == "ready" and set(ready.json()["checks"].values()) == {"ok"}
     for text in (r.text, ready.text):
         assert SENTINEL_KEY not in text and str(tmp_path) not in text and "jwt" not in text.lower()
+
+
+def test_configuration_status_never_exposes_secrets(ctx):
+    r = ctx.client.get("/api/health/configuration")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["llm"] == "configured"
+    assert body["embedding"] == "configured"
+    assert body["provider"]["llm"] == "openai"
+    assert SENTINEL_KEY not in r.text
 
 
 def test_unexpected_errors_never_leak_internals(ctx, caplog):
@@ -152,10 +197,10 @@ def test_api_key_never_appears_in_responses_or_logs(ctx, caplog):
 
 
 def test_log_redaction():
-    dirty = (f"key={FAKE_OPENAI_KEY} and {FAKE_GOOGLE_KEY} and Bearer abcdefghijkl123456 "
+    dirty = (f"key={FAKE_OPENAI_KEY} and {FAKE_GOOGLE_KEY} and {FAKE_AQUA_GOOGLE_KEY} and Bearer abcdefghijkl123456 "
              '{"password": "hunter2hunter2"} api_key=abc123def456ghi789 ' + FAKE_JWT)
     clean = redact(dirty)
-    for secret in (FAKE_OPENAI_KEY, FAKE_GOOGLE_KEY, FAKE_JWT, "abcdefghijkl123456", "hunter2hunter2", "abc123def456"):
+    for secret in (FAKE_OPENAI_KEY, FAKE_GOOGLE_KEY, FAKE_AQUA_GOOGLE_KEY, FAKE_JWT, "abcdefghijkl123456", "hunter2hunter2", "abc123def456"):
         assert secret not in clean
 
 

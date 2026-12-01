@@ -26,3 +26,23 @@ async def ready(request: Request) -> dict:
         except Exception:
             checks[name] = "unavailable"
     return {"status": "ready" if all(v == "ok" for v in checks.values()) else "degraded", "service": "rag-api", "checks": checks}
+
+
+@router.get("/health/configuration")
+async def configuration(request: Request) -> dict:
+    """Report safe configuration status without exposing variable names beyond provider identities."""
+    settings = request.app.state.settings
+    return {
+        "database": "configured" if settings.is_postgres else "not_configured",
+        "llm": "configured" if settings.llm_model and settings.llm_api_key.get_secret_value() else "not_configured",
+        "embedding": (
+            "configured"
+            if settings.embedding_provider == "local"
+            or (settings.embedding_model and settings.effective_embedding_api_key.get_secret_value())
+            else "not_configured"
+        ),
+        "provider": {
+            "llm": settings.llm_provider,
+            "embedding": settings.embedding_provider,
+        },
+    }

@@ -37,6 +37,18 @@ def upstream_to_app_error(exc: UpstreamError, service: str = "AI") -> AppError:
         return AppError("UPSTREAM_TIMEOUT", f"The {service} service took too long to respond. Please try again.", 504)
     if exc.kind == "rate_limited":
         return AppError("UPSTREAM_BUSY", f"The {service} service is busy right now. Please try again shortly.", 503)
+    if exc.kind == "auth":
+        return AppError(
+            "UPSTREAM_ERROR",
+            f"The {service} service rejected authentication. Check the server API key configuration.",
+            502,
+        )
+    if exc.kind == "bad_response":
+        return AppError(
+            "UPSTREAM_ERROR",
+            f"The {service} service returned an unexpected response. Please try again.",
+            502,
+        )
     return AppError("UPSTREAM_ERROR", f"The {service} service is temporarily unavailable. Please try again later.", 502)
 
 

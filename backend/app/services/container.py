@@ -55,7 +55,12 @@ def build_services(settings: Settings, *, llm: LLMClient | None = None, embedder
     vectors: VectorIndex
     if settings.is_postgres:
         try:
-            pool = create_pg_pool(settings.normalized_database_url)
+            pool = create_pg_pool(
+                settings.normalized_database_url,
+                min_size=settings.db_pool_min,
+                max_size=settings.db_pool_max,
+                timeout=settings.db_connect_timeout,
+            )
             with pool.connection() as conn:
                 with conn.transaction():
                     ensure_schema_current(conn)

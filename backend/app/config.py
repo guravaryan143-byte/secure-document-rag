@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     # --- auth ----------------------------------------------------------------
     jwt_secret: SecretStr = SecretStr("")
+    jwt_secret_key: SecretStr = SecretStr("")
     jwt_expire_minutes: int = 60
     allow_registration: bool = True
     login_max_failures: int = 5
@@ -50,11 +51,15 @@ class Settings(BaseSettings):
     # --- storage -------------------------------------------------------------
     database_url: str = ""
     data_dir: str = ""
+    db_pool_min: int = 1
+    db_pool_max: int = 10
+    db_connect_timeout: float = 5.0
 
     # --- LLM -----------------------------------------------------------------
     llm_provider: Literal["gemini", "openai", "anthropic"] = "gemini"
     llm_model: str = ""
     llm_api_key: SecretStr = SecretStr("")
+    gemini_api_key: SecretStr = SecretStr("")
     llm_base_url: str = ""
     llm_timeout_seconds: float = 45.0
     llm_max_output_tokens: int = 1024
@@ -92,8 +97,19 @@ class Settings(BaseSettings):
     rate_limit_query_per_minute: int = 20
     rate_limit_default_per_minute: int = 120
 
+    @field_validator("llm_max_output_tokens", mode="before")
+    @classmethod
+    def _blank_llm_max_output_tokens(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 1024
+        return value
+
     @model_validator(mode="after")
     def _sanity(self) -> "Settings":
+        if not self.jwt_secret.get_secret_value() and self.jwt_secret_key.get_secret_value():
+            self.jwt_secret = self.jwt_secret_key
+        if not self.llm_api_key.get_secret_value() and self.llm_provider == "gemini" and self.gemini_api_key.get_secret_value():
+            self.llm_api_key = self.gemini_api_key
         if not 100 <= self.chunk_size <= 8000:
             raise ValueError("CHUNK_SIZE must be between 100 and 8000")
         if not 0 <= self.chunk_overlap < self.chunk_size:
@@ -106,6 +122,10 @@ class Settings(BaseSettings):
             raise ValueError("MAX_UPLOAD_MB must be between 0 and 50")
         if not 1 <= self.embedding_dim <= 4096:
             raise ValueError("EMBEDDING_DIM must be between 1 and 4096")
+        if not 1 <= self.db_pool_min <= self.db_pool_max <= 100:
+            raise ValueError("DB_POOL_MIN and DB_POOL_MAX must satisfy 1 <= min <= max <= 100")
+        if not 1.0 <= self.db_connect_timeout <= 60.0:
+            raise ValueError("DB_CONNECT_TIMEOUT must be between 1 and 60 seconds")
         return self
 
     # --- derived values --------------------------------------------------------
@@ -165,8 +185,10 @@ class Settings(BaseSettings):
     def effective_embedding_api_key(self) -> SecretStr:
         if self.embedding_api_key.get_secret_value():
             return self.embedding_api_key
-        if self.embedding_provider == self.llm_provider:
+        if self.embedding_provider == self.llm_provider and self.llm_api_key.get_secret_value():
             return self.llm_api_key
+        if self.embedding_provider == "gemini" and self.gemini_api_key.get_secret_value():
+            return self.gemini_api_key
         return self.embedding_api_key
 
     @property
@@ -185,8 +207,12 @@ class Settings(BaseSettings):
             issues.append("EMBEDDING_DIM must be <= 2000 when using PostgreSQL pgvector HNSW indexes")
 
         if prod:
+            if not self.database_url:
+                issues.append("DATABASE_URL is required for PostgreSQL in production")
+            elif not self.database_url.startswith(("postgresql://", "postgres://")):
+                issues.append("DATABASE_URL must use postgresql:// or postgres:// in production")
             if len(self.jwt_secret.get_secret_value()) < 32:
-                issues.append("JWT_SECRET must be set to a random value of at least 32 characters in production")
+                issues.append("JWT_SECRET (or JWT_SECRET_KEY) must be set to a random value of at least 32 characters in production")
             if "*" in self.cors_origin_list or not self.cors_origin_list:
                 issues.append("CORS_ORIGINS must list explicit origins (no '*') in production")
             if "*" in self.allowed_host_list or not self.allowed_host_list:
@@ -196,14 +222,18 @@ class Settings(BaseSettings):
             if not self.llm_model:
                 issues.append("LLM_MODEL is required")
             if not self.llm_api_key.get_secret_value():
-                issues.append("LLM_API_KEY is required")
+                issues.append(
+                    "LLM_API_KEY (or GEMINI_API_KEY when LLM_PROVIDER=gemini) is required"
+                    if self.llm_provider == "gemini"
+                    else "LLM_API_KEY is required"
+                )
             issues += self._url_problem("LLM_BASE_URL", self.llm_base_url)
 
         if check_embeddings and self.embedding_provider != "local":
             if not self.embedding_model:
                 issues.append("EMBEDDING_MODEL is required")
             if not self.effective_embedding_api_key.get_secret_value():
-                issues.append("EMBEDDING_API_KEY (or LLM_API_KEY with the same provider) is required")
+                issues.append("EMBEDDING_API_KEY (or LLM_API_KEY / GEMINI_API_KEY) is required")
             issues += self._url_problem("EMBEDDING_BASE_URL", self.embedding_base_url)
         if prod and self.embedding_provider == "local":
             issues.append("EMBEDDING_PROVIDER=local is a development stub and is not allowed in production")

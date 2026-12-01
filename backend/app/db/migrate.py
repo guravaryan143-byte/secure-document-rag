@@ -127,11 +127,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--embedding-dim", type=int, default=None, help="Vector dimension (defaults to EMBEDDING_DIM from env/.env)")
     parser.add_argument("--schema", default=None, help="Optional target schema name")
     parser.add_argument("--check", action="store_true", help="Check whether schema is up to date without applying migrations")
+    parser.add_argument("--if-postgres", action="store_true", help="Exit 0 silently if DATABASE_URL is not PostgreSQL")
     args = parser.parse_args(argv)
 
     settings = load_settings()
     dsn = args.database_url or settings.normalized_database_url
     if not dsn.startswith(("postgresql://", "postgres://")):
+        if args.if_postgres and not dsn:
+            print("DATABASE_URL is empty (SQLite mode); skipping PostgreSQL migrations.")
+            return 0
+        if args.if_postgres and dsn.startswith("sqlite:///"):
+            print("DATABASE_URL uses sqlite:///; skipping PostgreSQL migrations.")
+            return 0
         print("ERROR: A postgresql:// DATABASE_URL is required (pass --database-url or set DATABASE_URL).", file=sys.stderr)
         return 2
     if dsn.startswith("postgres://"):

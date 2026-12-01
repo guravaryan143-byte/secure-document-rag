@@ -64,7 +64,7 @@ class GeminiLLM(_Base):
         )
         try:
             parts = data["candidates"][0]["content"]["parts"]
-            return "".join(p.get("text", "") for p in parts)
+            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
         except (KeyError, IndexError, TypeError):
             raise UpstreamError("bad_response", provider="gemini") from None
 

@@ -4,12 +4,22 @@
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+*.pdp
+*.dump
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
 
 # Runtime data (uploads, vector DB, SQLite)
 data/
 chroma/
+uploads/
+documents/
+storage/
 *.db
-*.sqlite3
 
 # Python
 __pycache__/
@@ -23,6 +33,10 @@ htmlcov/
 
 # Node / editors / OS
 node_modules/
+dist/
+build/
+coverage/
+.coverage.*
 .vscode/
 .idea/
 .DS_Store

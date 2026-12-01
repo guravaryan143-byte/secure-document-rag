@@ -17,6 +17,7 @@ TEXT_SUFFIXES = {".py", ".js", ".html", ".css", ".md", ".txt", ".json", ".yml", 
 PROVIDER_PATTERNS = {
     "OpenAI/Anthropic-style key": re.compile(r"sk-[A-Za-z0-9_\-]{20,}"),
     "Google API key": re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
+    "Google Vertex/AI Studio key": re.compile(r"AQ\.[0-9A-Za-z_\-]{20,}"),
     "JWT": re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
     "Private key block": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     "Supabase/Service-role style token": re.compile(r"service_role[\"']?\s*[:=]\s*[\"'][A-Za-z0-9._\-]{20,}"),
@@ -26,7 +27,11 @@ ASSIGNMENT = re.compile(r"""(?i)\b(api[_-]?key|secret|password|token)\b\s*[=:]\s
 
 def _files(root: Path):
     for path in root.rglob("*"):
-        if path.is_file() and not (set(path.relative_to(root).parts) & SKIP_DIRS) and path.suffix in TEXT_SUFFIXES:
+        if not path.is_file() or (set(path.relative_to(root).parts) & SKIP_DIRS):
+            continue
+        if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
+            continue  # local untracked env files; git-ignore enforcement happens below
+        if path.suffix in TEXT_SUFFIXES:
             yield path
 
 

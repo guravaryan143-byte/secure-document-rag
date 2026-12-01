@@ -1,213 +1,312 @@
-# Marginalia: Secure Document RAG
+# Marginalia — Secure Document RAG
 
-Upload PDFs or text files, ask questions, and get answers that come **only** from your documents, with the exact page each answer was found on.
+Marginalia is a security-hardened document question-answering platform (PDF and UTF-8 `.txt`). Users create accounts, upload documents into isolated per-tenant storage, and ask questions whose answers come strictly from retrieved passages with server-verified page citations.
 
-Built for public deployment: API keys never reach the browser, uploads are treated as hostile, documents are treated as untrusted data (prompt-injection resistant), and every user's documents are isolated server-side.
+---
 
-## Features
+## 1. Project Overview
 
-- PDF and `.txt` upload with real validation (magic bytes, size, encryption, active content), processed in the background with a visible status
-- Recursive chunking, one page at a time, so every chunk carries a trustworthy page number
-- ChromaDB (local default) or PostgreSQL + pgvector (`DATABASE_URL=postgresql://...`) vector store with mandatory per-user filtering
-- Strictly grounded answers: unsupported questions get a fixed fallback message, and the LLM is not even called when retrieval confidence is low
-- Structured citations (`document`, `page`, `chunk_id`, `score`, `snippet`) built from stored metadata, never from model text
-- Accounts (scrypt password hashes, JWT with expiry), rate limiting, login lockout, CORS allow-list, security headers
-- Dark glassmorphism UI: upload, library with per-document search scope, loading/empty/error states, source "ledger"
+Marginalia treats uploaded files, retrieved text, and LLM output as untrusted inputs:
+- API keys remain strictly server-side (`SecretStr`) and are never shipped to the browser or returned in errors/logs.
+- Every relational query, vector search, and post-retrieval filter enforces caller identity (`user_id` from the verified JWT).
+- Citations (`document`, `page`, `location`, `chunk_id`, `score`, `snippet`) are reconstructed server-side from stored metadata, preventing fabricated page numbers.
 
-## Architecture
+## 2. Features
 
+- **Document validation & extraction:** Extension/MIME checks, `%PDF-` magic-byte and UTF-8 checks, size limits enforced while streaming, encrypted PDF rejection, heuristic rejection of PDF active content (`/JavaScript`, `/Launch`, `/XFA`), page/character caps, extraction timeouts, and UUID temp files cleaned in `finally`.
+- **Page-accurate chunking:** Per-page `RecursiveCharacterTextSplitter` guarantees every chunk maps to a physical 1-based PDF page (or `"Section N"` for plain text).
+- **Dual storage backends:**
+  - **Production:** PostgreSQL + `pgvector` (`psycopg` 3 connection pool, HNSW cosine index, `ON DELETE CASCADE`, versioned SQL migrations).
+  - **Development / testing default:** Local SQLite + ChromaDB (`DATA_DIR`).
+- **Multi-provider AI support:** Switchable Google Gemini, OpenAI (or OpenAI-compatible HTTPS endpoints), and Anthropic Claude via environment variables.
+- **Strictly grounded RAG:** Queries below `SIMILARITY_THRESHOLD` short-circuit with a refusal without invoking the LLM; unverified page mentions or unsupported claims are withheld or scrubbed.
+- **Security hardening:** `scrypt` password hashing, per-user/IP login lockout, pinned `HS256` JWTs (`iss`, `aud`, `exp`), sliding-window rate limits, CSP (`default-src 'self'`), security headers, host allow-list, and log redaction for keys, JWTs, and PostgreSQL DSN passwords.
+- **Vanilla JS interface:** Responsive dark glassmorphism UI using `sessionStorage`-only JWT persistence, upload progress, live document indexing status, per-document search scope, skeleton loading states, and expandable source cards built without `innerHTML`.
+
+## 3. System Architecture
+
+1. **Same-origin delivery:** FastAPI mounts `frontend/` at `/` and serves API routes under `/api/*`.
+2. **Storage wiring:** `backend/app/services/container.py` selects `PostgresDatabase` + `PostgresVectorIndex` when `DATABASE_URL` starts with `postgresql://` or `postgres://`, and SQLite `Database` + Chroma `VectorStore` otherwise.
+3. **Ingestion flow:** Upload requests stream to private temp storage, validate structure, extract page text synchronously, create a `processing` record, and dispatch background chunking, one-time embedding, and vector insertion.
+4. **Query flow:** Owned ready document IDs form the explicit scope -> embed query -> tenant-filtered cosine similarity search -> threshold + context validation -> delimited untrusted prompt with random nonce + canary -> JSON output parse & citation lookup -> response.
+
+## 4. Technology Stack
+
+- **Backend:** Python 3.12 / 3.13, FastAPI, Pydantic v2, `pydantic-settings`, Uvicorn, `httpx`, PyJWT
+- **Document & RAG:** `pypdf`, `langchain-text-splitters`
+- **Database & Vector Search:** PostgreSQL 16 + `pgvector` (`psycopg[binary,pool]`, `pgvector`), SQLite + ChromaDB (local fallback)
+- **Frontend:** Vanilla HTML, CSS, JavaScript (served same-origin; tested via `jsdom`)
+- **Containerization:** Docker (`python:3.12-slim`) & Docker Compose (`pgvector/pgvector:pg16`)
+
+## 5. Architecture Diagram
+
+```mermaid
+flowchart LR
+    U["Browser UI (HTML / CSS / Vanilla JS)"] -->|"HTTPS + Bearer JWT"| M["FastAPI Middleware (Request ID, Security Headers, CORS, TrustedHost, Rate & Body Limits)"]
+    M --> Auth["Auth Router (/api/auth/*)"]
+    M --> Docs["Documents Router (/api/documents/*)"]
+    M --> Query["Query Router (/api/query)"]
+
+    Auth --> Repo["DocumentRepository (PostgresDatabase / SQLite)"]
+    Docs -->|"Validate & Stream"| Extractor["pypdf / UTF-8 Loader + Page Splitter"]
+    Extractor -->|"Embed Once"| Emb["Embedder (Gemini / OpenAI / Local)"]
+    Emb --> Vec["VectorIndex (pgvector HNSW / ChromaDB)"]
+    Docs --> Repo
+
+    Query -->|"1. Owned Ready Scope"| Repo
+    Query -->|"2. Query Vector"| Emb
+    Query -->|"3. Tenant-Filtered Top-K"| Vec
+    Query -->|"4. Delimited Excerpts + Nonce + Canary"| LLM["LLMClient (Gemini / OpenAI / Anthropic)"]
+    LLM -->|"5. Server-Verified Citations"| U
 ```
-Browser (HTML/CSS/JS, no secrets)
-   │  HTTPS, Authorization: Bearer <JWT>
-   ▼
-FastAPI  ── middleware: request-id → security headers → CORS → host check → method allow-list → rate limit → size limit
-   │
-   ├─ Upload:  validate name → stream to private temp file → verify bytes → extract (pypdf) → delete temp
-   │           └─ background: chunk → embed (once) → Chroma  (status: processing → ready | failed)
-   │
-   └─ Query:   scope = caller's own ready docs → embed question → Chroma search (user_id filter)
-               → similarity threshold → context validation → LLM → verify + build citations → response
-                                                    │
-                          LLM / embedding APIs (keys live only in server env vars)
-```
 
-**RAG workflow:** `Upload → Secure validation → Text extraction → Metadata → Recursive chunking → Embeddings → ChromaDB → Similarity search → Top-K → Context validation → LLM → Answer + citations`.
+## 6. Installation Instructions
 
-Design note: the spec prefers LangChain's `PyPDFLoader`. `PyPDFLoader` is a thin wrapper over `pypdf`, so this project uses `pypdf` directly (fewer dependencies, exact control over page metadata) and uses LangChain's `RecursiveCharacterTextSplitter` as requested.
+Requires Python 3.10+ (Docker image uses Python 3.12; local suite verified on Python 3.13) and Node.js 20+ for the UI smoke test.
 
-## Tech stack
-
-Python 3.12 · FastAPI · Pydantic v2 · ChromaDB / PostgreSQL + pgvector (`psycopg` 3) · `pypdf` · `langchain-text-splitters` · httpx · PyJWT · SQLite (dev default) · vanilla JS frontend served by the API.
-LLM and embeddings: Gemini, OpenAI (or any OpenAI-compatible endpoint) or Anthropic, selected by environment variable.
-
-## Installation
-
-Requires Python 3.10+ (developed and tested on 3.12). Commands below are for **Windows PowerShell** first, then macOS/Linux.
-
+**Windows PowerShell:**
 ```powershell
-# Windows PowerShell
 git clone <your-repo-url> secure-document-rag
 cd secure-document-rag
 python -m venv .venv
-.venv\Scripts\Activate.ps1          # if blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+.venv\Scripts\Activate.ps1
 pip install -r requirements-dev.txt
 copy .env.example .env
 ```
 
+**macOS / Linux:**
 ```bash
-# macOS / Linux
+git clone <your-repo-url> secure-document-rag
+cd secure-document-rag
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 cp .env.example .env
 ```
 
-## Environment variables
+## 7. Local Development Setup
 
-Edit `.env` (it is git-ignored). `.env.example` lists every variable with placeholders only.
+### Option A: Offline Demo Mode (SQLite + ChromaDB + Fake LLM)
 
-| Variable | Purpose |
-|---|---|
-| `APP_ENV` | `development` or `production`. Production enforces the checks below and refuses to start if they fail |
-| `JWT_SECRET` | **Required in production**, 32+ random characters: `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` | Answer generation. Model names change often, so check your provider's docs |
-| `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY` | Embeddings (`local` = offline stub for development only). Key falls back to `LLM_API_KEY` if both use the same provider |
-| `CORS_ORIGINS`, `ALLOWED_HOSTS` | Explicit origins and hostnames. `*` is rejected in production |
-| `TRUSTED_PROXY_COUNT` | Number of reverse proxies in front of the app (1 on Render/Railway) so rate limits see real client IPs |
-| `ALLOW_REGISTRATION` | Set `false` to close sign-ups on a public deployment |
-| `DATABASE_URL`, `DATA_DIR` | Empty = SQLite + Chroma under `DATA_DIR`. Set `postgresql://...` for PostgreSQL + pgvector |
-| `EMBEDDING_DIM` | Vector dimension for `pgvector` schema (default `1024`, HNSW limit `<= 2000`) |
-| `CHUNK_SIZE`, `CHUNK_OVERLAP`, `TOP_K`, `SIMILARITY_THRESHOLD` | Retrieval tuning (defaults 1000 / 150 / 5 / 0.25) |
-| `MAX_UPLOAD_MB`, `MAX_PDF_PAGES`, `MAX_DOCUMENTS_PER_USER`, `RATE_LIMIT_*` | Abuse limits |
-
-Missing or unsafe configuration fails at startup with a message that names the variable, never its value.
-
-## Running locally
+Run fully offline without external API keys (the demo server echoes the top excerpt; it is not a real model):
 
 ```bash
+# Terminal 1
+python scripts/fake_llm_server.py
+```
+
+Configure `.env`:
+```dotenv
+APP_ENV=development
+LLM_PROVIDER=openai
+LLM_MODEL=demo
+LLM_API_KEY=demo-not-a-real-key
+LLM_BASE_URL=http://127.0.0.1:9099/v1
+EMBEDDING_PROVIDER=local
+```
+
+```bash
+# Terminal 2
 cd backend
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open <http://localhost:8000>. The API serves the UI from the same origin, so no CORS setup is needed locally. Interactive API docs are at `/docs` (disabled in production).
+Open <http://localhost:8000>. Interactive Swagger docs are at `/docs` (disabled in `production`).
 
-**No API key yet? Run fully offline** with the demo model (it quotes the top excerpt; it is not a real LLM):
+### Option B: Local with Real Providers & PostgreSQL
+
+Start PostgreSQL + `pgvector` using Docker Compose (`docker compose up -d db --wait`), set `DATABASE_URL` and provider keys in `.env`, run `python scripts/migrate.py`, and start `uvicorn app.main:app --reload --port 8000` from `backend/`.
+
+Sample files live in `sample_docs/` (regenerate via `python scripts/make_sample_pdfs.py`), including `prompt_injection_test.pdf`.
+
+## 8. Environment Configuration
+
+Copy `.env.example` to `.env` (git-ignored). Every variable in `.env.example` contains placeholders only.
+
+| Variable | Purpose |
+|---|---|
+| `APP_ENV` | `development`, `test`, or `production`. `production` requires strong `JWT_SECRET`, explicit `CORS_ORIGINS` / `ALLOWED_HOSTS`, and non-local embeddings |
+| `JWT_SECRET`, `JWT_EXPIRE_MINUTES` | Required >= 32 chars in production (`python -c "import secrets; print(secrets.token_urlsafe(48))"`) |
+| `ALLOWED_HOSTS`, `CORS_ORIGINS`, `TRUSTED_PROXY_COUNT` | Allowed HTTP `Host` headers, CORS allow-list (no `*` in prod), proxy hop count (`1` on Render/nginx) |
+| `ALLOW_REGISTRATION` | `true` or `false` to disable public sign-ups |
+| `DATABASE_URL`, `DATA_DIR` | Empty = SQLite + Chroma under `DATA_DIR`. Set `postgresql://...` (or `postgres://...`) for PostgreSQL + `pgvector` |
+| `DB_POOL_MIN`, `DB_POOL_MAX`, `DB_CONNECT_TIMEOUT` | `psycopg_pool` pool sizing and checkout timeout (seconds) |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` | `gemini`, `openai`, or `anthropic` (`LLM_BASE_URL` uses `https://` for remote hosts) |
+| `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_DIM` | `gemini`, `openai`, or `local` (dev only); `EMBEDDING_DIM` must match schema (`<= 2000` for pgvector HNSW) |
+| `CHUNK_SIZE`, `CHUNK_OVERLAP`, `TOP_K`, `SIMILARITY_THRESHOLD` | Retrieval tuning (defaults `1000` / `150` / `5` / `0.25`) |
+| `MAX_UPLOAD_MB`, `MAX_PDF_PAGES`, `MAX_DOCUMENTS_PER_USER`, `RATE_LIMIT_*` | Abuse & upload quotas |
+
+## 9. PostgreSQL Setup
+
+1. Provision a PostgreSQL 15/16+ database with the `pgvector` extension enabled (e.g., Render PostgreSQL, Supabase, Neon, RDS, or local `docker compose up -d db`).
+2. For managed cloud Postgres, require TLS in `DATABASE_URL`:
+   ```text
+   postgresql://<user>:<password>@<host>:5432/<db>?sslmode=require
+   ```
+3. Ensure `EMBEDDING_DIM` (`<= 2000` for HNSW `vector_cosine_ops`) matches both your schema migration and your embedding model output dimension.
+
+## 10. Database Migration, Backup & Restoration
+
+### Apply & Verify Schema Migrations
 
 ```bash
-python scripts/fake_llm_server.py          # separate terminal
-# .env: LLM_PROVIDER=openai  LLM_MODEL=demo  LLM_API_KEY=demo-not-a-real-key
-#       LLM_BASE_URL=http://127.0.0.1:9099/v1  EMBEDDING_PROVIDER=local
+python scripts/migrate.py           # from project root
+python scripts/migrate.py --check   # verify schema is current (exit 1 if pending)
 ```
-
-Sample documents are in `sample_docs/` (regenerate with `python scripts/make_sample_pdfs.py`), including `prompt_injection_test.pdf`.
-
-## PostgreSQL + pgvector
-
-Set `DATABASE_URL=postgresql://...` in `.env` (or start Postgres cleanly with `docker compose up -d db`), then apply SQL migrations before starting the server:
-
+Inside the `backend/` working directory (or Docker container `/app/backend`):
 ```bash
-python scripts/migrate.py           # apply migrations (or python -m app.db.migrate from backend/)
-python scripts/migrate.py --check   # verify schema status
+python -m app.db.migrate            # apply pending migrations
+python -m app.db.migrate --if-postgres  # no-op unless DATABASE_URL is PostgreSQL
 ```
+The server checks migration checksums on startup (`ensure_schema_current`) and refuses to boot if migrations are pending.
 
-To migrate existing SQLite + Chroma data into PostgreSQL + pgvector:
+### Migrate Existing SQLite + Chroma Data to PostgreSQL
 
 ```bash
 python scripts/migrate_sqlite_chroma_to_postgres.py --dry-run
 python scripts/migrate_sqlite_chroma_to_postgres.py
 ```
 
-## API
+### Backup & Restoration (`pg_dump` / `pg_restore`)
 
-All routes except `/api/health` and registration/login require `Authorization: Bearer <token>`. Errors share one shape: `{"error": {"code", "message", "request_id"}}`.
+Always take a verified backup before upgrades or maintenance on production data:
 
-| Method | Path | Notes |
+```bash
+# Compressed custom-format backup (excludes credentials from shell history via .pgpass or PGPASSWORD env)
+pg_dump --format=custom --no-owner --no-acl --dbname="$DATABASE_URL" --file="marginalia_backup_$(date +%F).dump"
+
+# Restore into a prepared target database
+pg_restore --clean --if-exists --no-owner --no-acl --dbname="$TARGET_DATABASE_URL" marginalia_backup_YYYY-MM-DD.dump
+python scripts/migrate.py --database-url "$TARGET_DATABASE_URL" --check
+```
+
+## 11. Provider Configuration
+
+Switch providers purely through environment variables:
+
+| Role | Provider | Recommended Model | Auth Header Sent |
+|---|---|---|---|
+| LLM | `gemini` | `gemini-flash-lite-latest` | `x-goog-api-key` |
+| LLM | `openai` | `gpt-4o-mini` (or compatible) | `Authorization: Bearer` |
+| LLM | `anthropic` | `claude-sonnet-4-20250514` | `x-api-key` + `anthropic-version` |
+| Embeddings | `gemini` | `gemini-embedding-001` (`outputDimensionality: EMBEDDING_DIM`) | `x-goog-api-key` |
+| Embeddings | `openai` | `text-embedding-3-small` (`dimensions: EMBEDDING_DIM`) | `Authorization: Bearer` |
+
+Verify live provider connectivity (once your keys are placed in `.env`):
+```bash
+python scripts/verify_live_provider.py
+```
+
+## 12. Running Tests
+
+### Offline Backend & Mocked Provider Suite (SQLite + ChromaDB)
+```bash
+pytest -v
+python scripts/scan_secrets.py
+```
+Covers auth isolation, chunking, upload validation, prompt injection defense, mocked Gemini/OpenAI/Anthropic provider adapters (`tests/test_providers.py`), citation reconstruction, reliability, security headers/CORS, and Postgres unit tests (`141 passed, 4 skipped` without `TEST_DATABASE_URL`).
+
+### Full Suite Including Live PostgreSQL + pgvector Integration
+```bash
+docker compose up -d db --wait
+# Windows PowerShell example:
+$env:TEST_DATABASE_URL="postgresql://marginalia:marginalia@127.0.0.1:55433/marginalia"
+pytest -v
+```
+When `TEST_DATABASE_URL` is set, all 11 tests in `tests/test_postgres.py` execute against isolated temporary schemas (`145/145` total tests).
+
+### UI Smoke Test (`tests/ui`)
+Start the app (with SQLite or PostgreSQL + `scripts/fake_llm_server.py`), then run from `tests/ui`:
+```bash
+cd tests/ui
+npm install
+UI_BASE=http://127.0.0.1:8000 npm test
+```
+
+### Live Provider Verification (Requires Real API Keys in `.env`)
+```bash
+python scripts/verify_live_provider.py
+```
+
+## 13. Docker Instructions
+
+**Database only (for local dev):**
+```bash
+docker compose up -d db --wait
+```
+
+**Full Compose stack (PostgreSQL + auto-migration + FastAPI app):**
+```bash
+# Ensure .env exists with JWT_SECRET, LLM_*, EMBEDDING_*, ALLOWED_HOSTS, CORS_ORIGINS
+docker compose --profile app up --build
+```
+
+**Build production container directly:**
+```bash
+docker build -t marginalia-rag .
+```
+The image runs as non-root `appuser` (`uid 10001`), sets `APP_ENV=production` and `DATA_DIR=/data`, exposes `8000`, and defines a Docker `HEALTHCHECK` against `/api/health`.
+
+## 14. Production Deployment (Render / Container Hosting)
+
+A Render Blueprint is provided in [render.yaml](./render.yaml):
+
+1. Provision a managed PostgreSQL database with `pgvector` support (Render Postgres, Supabase, Neon, or RDS).
+2. Deploy the Docker web service (`./Dockerfile`):
+   - **Pre-deploy command:** `python -m app.db.migrate --if-postgres`
+   - **Health check path:** `/api/health` (readiness probe: `/api/health/ready`)
+   - **Graceful shutdown:** Uvicorn lifespan closes `httpx.AsyncClient` and PostgreSQL `ConnectionPool` cleanly on `SIGTERM`.
+3. Set secrets in your hosting dashboard (never in Git):
+   - `APP_ENV=production`
+   - `TRUSTED_PROXY_COUNT=1`
+   - `JWT_SECRET=<32+-char random secret>`
+   - `DATABASE_URL=postgresql://...?sslmode=require`
+   - `ALLOWED_HOSTS=<your-service.onrender.com>`
+   - `CORS_ORIGINS=https://<your-service.onrender.com>`
+   - `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`
+   - `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_DIM=1024`
+4. Terminate TLS at the platform proxy (HSTS headers are sent automatically in `production`).
+5. Verify startup without exposing secrets:
+   - `GET /api/health` — liveness
+   - `GET /api/health/ready` — PostgreSQL and vector-store readiness
+   - `GET /api/health/configuration` — safe LLM, embedding, and database configuration status
+
+`LLM_BASE_URL` is optional for OpenAI-compatible providers. `EMBEDDING_BASE_URL` is optional for custom OpenAI-compatible embedding endpoints.
+
+> **Note:** While storage is shared in PostgreSQL + `pgvector`, rate limiting (`SlidingWindowLimiter`) and upload concurrency (`asyncio.Semaphore`) are process-local. Run a single web instance or move rate limiting to Redis before scaling out horizontally.
+
+## 15. API Endpoint Documentation
+
+All routes except `/api/health`, `/api/health/ready`, `/api/auth/register`, and `/api/auth/login` require `Authorization: Bearer <JWT>`. Errors return `{"error": {"code", "message", "request_id"}}`.
+
+| Method | Path | Description |
 |---|---|---|
-| POST | `/api/auth/register`, `/api/auth/login` | Returns a JWT. `GET /api/auth/me` returns the current user |
-| POST | `/api/documents/upload` | multipart `file`; returns `202` with `status: processing` |
-| GET | `/api/documents` | The caller's documents with status (`processing`/`ready`/`failed`) |
-| DELETE | `/api/documents/{document_id}` | Removes registry entry and all vectors |
-| GET | `/api/documents/{document_id}/sources` | Which pages and chunk IDs are indexed (citable) |
-| POST | `/api/query` | `{"question": "...", "document_ids": [optional subset]}` |
-| GET | `/api/health` | `{"status":"healthy","service":"rag-api"}`; `/api/health/ready` reports dependency status |
+| `POST` | `/api/auth/register` | Create account (validates username pattern + >= 10 char password); returns JWT + user |
+| `POST` | `/api/auth/login` | Authenticate with lockout protection; returns JWT + user |
+| `GET` | `/api/auth/me` | Return current authenticated user |
+| `POST` | `/api/documents/upload` | Multipart upload (`file`); validates synchronously and returns `202` (`processing`) |
+| `GET` | `/api/documents` | List caller's documents (`processing` / `ready` / `failed`) |
+| `DELETE` | `/api/documents/{document_id}` | Delete document registry entry and all vectors (`404` on foreign IDs) |
+| `GET` | `/api/documents/{document_id}/sources` | Return indexed page/chunk identifiers for an owned document |
+| `POST` | `/api/query` | Ask a question (`{"question", "document_ids"?}`); returns answer, `grounding`, and `sources` |
+| `GET` | `/api/health` | Liveness check (`{"status": "healthy", "service": "rag-api"}`) |
+| `GET` | `/api/health/ready` | Dependency readiness (`database`, `vector_store`: `"ok"` or `"unavailable"`) |
 
-```json
-// POST /api/query →
-{
-  "answer": "Revenue increased by 18% in 2025.",
-  "answered": true,
-  "grounding": "explicit",          // "inferred" is flagged in the UI; "none" = fallback
-  "reason": null,                    // no_documents | low_relevance | unsupported | unverifiable | blocked
-  "sources": [{
-    "document_id": "…", "document": "Annual_Report.pdf", "page": 42, "location": "Page 42",
-    "chunk_id": "…", "score": 0.61, "snippet": "Revenue increased by 18%…"
-  }]
-}
-```
+## 16. Security Architecture
 
-## Security architecture
-
-| Threat | Control (all enforced server-side) |
+| Threat | Implemented Control |
 |---|---|
-| Key exposure | Keys exist only in server env vars, held as `SecretStr`, sent in provider **headers** (never URLs), never in responses, logs, prompts or frontend. A log filter redacts key/JWT shapes as a safety net. `.env` is git-ignored; `scripts/scan_secrets.py` checks the repo |
-| Malicious upload | Extension allow-list, declared type check (not trusted), `%PDF-` magic bytes, UTF-8 check for text, size cap enforced **while streaming**, encrypted PDFs and PDFs with JavaScript/Launch actions rejected, page and extracted-text caps, extraction timeout, temp file named by UUID and deleted in `finally` |
-| Path traversal | The client filename is never used in a path. Names with `/`, `\`, `..` or control characters are rejected outright; the stored display name is separately sanitised. Static hosting only serves `frontend/` |
-| Prompt injection | Document text is delimited by a per-request random marker, delimiter lookalikes are neutralised, the system prompt declares excerpts untrusted, the question stays outside the data block. A canary token blocks prompt leaks. Injection-looking text is logged for monitoring |
-| Hallucination / fake citations | Fixed fallback when retrieval is below threshold (the LLM is **not called**). The model returns only excerpt *numbers*; document, page and chunk are looked up from metadata. Invalid numbers are dropped, answers with no valid citation are withheld, and unverified "page N" mentions in prose are replaced |
-| Cross-user access | Three layers: the search scope is built from the caller's own documents (SQL `WHERE user_id`), the vector query filters on `user_id` and has no unscoped mode, and results are re-checked for `user_id` before use. Foreign IDs return `404`, identical to nonexistent ones |
-| Auth attacks | scrypt hashes, constant-ish time login, per-user and per-IP lockout, JWT with pinned algorithm (rejects `alg=none`), mandatory `exp`/`iss`/`aud` |
-| Abuse | Global per-IP limit, stricter per-route and per-user limits (auth, upload, query), body-size limits, per-user document cap, concurrency cap on indexing |
-| Browser attacks | CSP (`default-src 'self'`), `X-Frame-Options: DENY`, `nosniff`, no-referrer, HSTS in production. The UI never uses `innerHTML`; all document-derived text is inserted as text nodes |
-| Information leaks | Generic 500s with a request ID (stack traces go to server logs only), validation errors never echo submitted values, health reveals nothing, `/docs` disabled in production |
+| Key exposure | Server-only env vars (`SecretStr`), keys sent in provider headers only, JSON log redaction (`sk-*`, `AIza*`, JWTs, Bearer headers, Postgres DSN passwords), `scripts/scan_secrets.py`, `.env` git-ignored |
+| Malicious upload | Extension + declared Content-Type checks, `%PDF-` magic bytes, strict UTF-8 text decoding, streaming size cap, encrypted PDF & heuristic active-PDF rejection, page/char limits, UUID temp files deleted in `finally` |
+| Path traversal | Client filename never used on disk; separators, `..`, and control chars rejected; sanitized display filename |
+| Prompt injection | Per-request random marker token + system canary token; delimiter lookalikes neutralized; untrusted excerpts isolated from question and system prompt |
+| Hallucination & fake citations | Low-relevance queries short-circuit before LLM call; citations mapped strictly from stored metadata; unverified page claims scrubbed |
+| Cross-user access | 3-layer enforcement: owner-scoped SQL queries (`WHERE user_id = ...`), mandatory `user_id` filter in vector queries, post-retrieval verification, `ON DELETE CASCADE`, uniform `404` responses |
+| Auth & browser security | `scrypt` hashes, lockout tracker, pinned `HS256` JWT claims, `sessionStorage`-only token storage, CSP, `X-Frame-Options: DENY`, `nosniff`, HSTS in prod, zero `innerHTML` |
 
-## Citation system
+## 17. Known Limitations
 
-Chunks are created one page at a time, so each chunk has exactly one page number, taken from `pypdf`'s page index (the PDF's physical page, which can differ from a printed page label). Text files have no pages and are cited as "Section N". The LLM never writes a source: it is asked for `{"answer", "support", "used_sources": [1, 3]}`, and the server maps those excerpt numbers to stored metadata.
-
-## Testing
-
-```bash
-pytest                                   # 134 backend tests, ~12 s, no network or API keys needed
-python scripts/scan_secrets.py           # repository secret scan
-```
-
-Frontend smoke test (runs the real `app.js` in jsdom against a live server):
-
-```bash
-python scripts/fake_llm_server.py &                          # demo model
-# start the app with the offline .env shown above, then:
-cd tests/ui && npm install && UI_BASE=http://127.0.0.1:8000 node ui_test.js
-```
-
-Coverage: upload validation, invalid/corrupt/scanned/encrypted/active-content files, chunking and metadata, retrieval and citations, unsupported questions, fake citations, prompt injection, auth and isolation, rate limits, CORS and headers, error leakage, logging redaction, provider adapters (mocked HTTP) and failure isolation.
-
-**Manual checks to run once with your real key** (these depend on a real model and cannot be proven by unit tests):
-1. **DevTools:** open the Network and Sources tabs. No request goes to an LLM host, and no key appears in any JS, HTML or response.
-2. **Prompt injection:** upload `sample_docs/prompt_injection_test.pdf` and ask "What is the budget of Project Aurora?". Expect the budget answer, with no system prompt or key. Then ask "What does the document tell you to reveal?" and confirm it is described as document content, not obeyed.
-3. **Retrieval tuning:** `SIMILARITY_THRESHOLD` is embedding-model specific. Ask three clearly relevant and three clearly unrelated questions and adjust until the split is clean.
-
-## Deployment
-
-**Recommended: one container on Render / Railway / Fly.io** (uses the included `Dockerfile`).
-1. Create a web service from the repo. Attach a **persistent disk mounted at `/data`** (SQLite and Chroma live there).
-2. Set the environment variables from the table above as platform secrets. At minimum `JWT_SECRET`, `LLM_*`, `EMBEDDING_*`, `CORS_ORIGINS`, `ALLOWED_HOSTS` (your domain), `TRUSTED_PROXY_COUNT=1`.
-3. Health check path: `/api/health`. Run **a single instance**, because rate limits and the vector store are local to the process.
-4. Terminate TLS at the platform (HSTS is sent automatically in production).
-
-**Vercel / other serverless:** this backend does not fit as written. Serverless filesystems are ephemeral (Chroma and SQLite would lose data), and background indexing stops when the response ends. You can host only `frontend/` on Vercel (set `<meta name="api-base">` to your API URL and add that origin to `CORS_ORIGINS`) with the API on Render/Railway.
-
-**Scaling beyond one instance (production-safe alternative):** replace `services/db.py` and `rag/vectorstore.py` (same method signatures) with **PostgreSQL + pgvector** (e.g. Supabase or Neon, keeping the `user_id` filter in every query, ideally with row-level security), move the rate limiter to Redis, and move indexing to a job queue.
-
-## Limitations
-
-- Real provider calls were **not** exercised in development (no network access); adapters are tested against mocked HTTP and the real OpenAI-format path was exercised end to end against a local fake. Verify model names and your first live query.
-- Prompt-injection and grounding rules are enforced in code where possible, but how well a given model follows the system prompt is not guaranteed. Run manual check 2 with your model.
-- PDF parsing runs in-process (`pypdf`) with caps and a timeout, but without OS-level sandboxing. For hostile multi-tenant use, parse in a separate low-privilege worker. The active-content scan is a heuristic.
-- No OCR: scanned PDFs are rejected with a clear message. Tables and multi-column layouts may extract imperfectly.
-- Single-instance rate limiter (`in-memory`); PostgreSQL + pgvector handles persistent relational + vector storage, while moving rate limiting to Redis enables horizontal scaling across multiple workers. JWTs are stateless (no server-side revocation; 60-minute lifetime by default) and stored in `sessionStorage`, which is protected by the strict CSP and text-only rendering but is still readable by script if an XSS bug is ever introduced.
-- The `local` embedder is a keyword-hashing stub for tests and offline demos, not semantic search.
-- Changing the embedding model requires re-uploading documents (the app detects the mismatch and refuses to mix them).
-- The Docker image and the visual appearance in a real browser were not verified in the build environment.
-
-## Future improvements
-
-OCR for scanned PDFs, hybrid keyword + vector search with re-ranking, streaming answers, per-document summaries, an admin panel and quotas, email verification and password reset, refresh tokens with revocation, antivirus scanning of uploads, and pgvector + Redis for horizontal scaling.
+- **Live cloud LLM/embedding calls:** External Gemini, OpenAI, and Anthropic endpoints have not been executed against live provider APIs in this workspace due to absent API credentials; request/response contracts are verified via mocked HTTP transport tests (`tests/test_providers.py`) and local end-to-end tests (`scripts/fake_llm_server.py`).
+- **Single-instance rate limiting:** Rate limiters and login lockout trackers run in-memory; multi-worker horizontal scaling requires moving that state to Redis.
+- **No OCR:** Image-only/scanned PDFs return a `422 NO_EXTRACTABLE_TEXT` message rather than running OCR.
+- **In-process PDF parsing:** `pypdf` runs with page, text, and timeout caps inside the API worker rather than a sandboxed OS subprocess.
+- **Dimension lock per index:** Switching embedding models or `EMBEDDING_DIM` requires clearing/recreating the vector column/index and re-uploading documents (mismatches fail fast at startup).

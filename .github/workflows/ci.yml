@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run secret scan
+        run: python scripts/scan_secrets.py
+
+      - name: Run backend tests
+        run: python -m pytest -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+
+      - name: Install UI test dependencies
+        run: npm ci --prefix tests/ui
+
+      - name: Start demo providers and backend
+        env:
+          APP_ENV: development
+          JWT_SECRET: ci-development-secret-not-for-production
+          ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+          CORS_ORIGINS: http://127.0.0.1:8000
+          LLM_PROVIDER: openai
+          LLM_MODEL: demo
+          LLM_API_KEY: ci-demo-not-a-real-key
+          LLM_BASE_URL: http://127.0.0.1:9099/v1
+          EMBEDDING_PROVIDER: local
+          EMBEDDING_MODEL: builtin
+          EMBEDDING_DIM: "1024"
+        run: |
+          python scripts/fake_llm_server.py &
+          fake_pid=$!
+          trap 'kill "$server_pid" "$fake_pid" 2>/dev/null || true' EXIT
+          cd backend
+          python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          server_pid=$!
+          cd ..
+          python - <<'PY'
+          import time
+          import urllib.request
+
+          deadline = time.time() + 30
+          while time.time() < deadline:
+              try:
+                  urllib.request.urlopen("http://127.0.0.1:8000/api/health", timeout=1)
+                  break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise SystemExit("backend did not start")
+          PY
+          npm --prefix tests/ui test

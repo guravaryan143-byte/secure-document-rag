@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-marginalia}
       POSTGRES_DB: ${POSTGRES_DB:-marginalia}
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-55433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
